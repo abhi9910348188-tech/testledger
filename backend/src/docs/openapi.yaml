@@ -1,3 +1,849 @@
 openapi: 3.0.3
-info: {title: TestLedger API, version: 1.0.0}
-paths: {}
+info:
+  title: TestLedger API
+  version: 1.0.0
+  description: |
+    REST API for TestLedger, a test case management system.
+
+    **Authentication** - call `POST /auth/login`, copy the `accessToken` from the
+    response and click **Authorize** (top right) to send it as a Bearer token.
+    Access tokens live 15 minutes; the browser app renews them silently through
+    an httpOnly refresh cookie (`POST /auth/refresh`).
+
+    **Roles** - `admin`, `test-lead`, `tester`, `read-only`. Each operation lists
+    the roles allowed to call it. Non-admins only see projects they are members of;
+    requests for other projects return 404.
+
+    **Rate limits** (per user + IP): auth 5 failed attempts / 15 min, test cases
+    100 / hour, executions 200 / hour, analytics 50 / hour. Responses carry
+    `RateLimit` / `RateLimit-Policy` headers; exceeding a limit returns `429`.
+
+    **Caching** - cached endpoints return `X-Cache: HIT|MISS`. Every response has
+    `X-Response-Time`.
+
+    Demo accounts: `admin@testledger.dev / Admin@123`, `lead@testledger.dev / Lead@1234`,
+    `tester@testledger.dev / Tester@123`, `viewer@testledger.dev / Viewer@123`.
+servers:
+  - url: /api
+security:
+  - bearerAuth: []
+tags:
+  - name: Auth
+  - name: Users
+  - name: Projects
+  - name: Test cases
+  - name: Suites
+  - name: Executions
+  - name: Runs
+  - name: Defects
+  - name: Analytics & metrics
+
+paths:
+  /health:
+    get:
+      tags: [Analytics & metrics]
+      summary: Health check (DB + cache status)
+      security: []
+      responses:
+        '200': { description: Healthy }
+        '503': { description: Database unreachable }
+
+  # ------------------------------------------------------------------ auth
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account (role is always `tester`)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string, example: Jane Doe }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8, description: 'Must contain a letter and a number' }
+      responses:
+        '201': { $ref: '#/components/responses/Session' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { description: Email already registered }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      description: Returns an access token and sets the `tl_refresh` httpOnly cookie.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, example: admin@testledger.dev }
+                password: { type: string, example: Admin@123 }
+      responses:
+        '200': { $ref: '#/components/responses/Session' }
+        '401': { description: Invalid email or password }
+        '403': { description: Account deactivated }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Exchange the refresh cookie for a new access token (rotates the cookie)
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Session' }
+        '401': { description: Missing, expired, revoked or re-used refresh token }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke the refresh token and clear the cookie
+      security: []
+      responses:
+        '204': { description: Logged out }
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user and their permissions
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+
+  # ------------------------------------------------------------------ users
+  /users:
+    get:
+      tags: [Users]
+      summary: List users - admin only
+      parameters:
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+        - { name: search, in: query, schema: { type: string } }
+        - { name: role, in: query, schema: { $ref: '#/components/schemas/Role' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/User' } }
+                  pagination: { $ref: '#/components/schemas/Pagination' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /users/directory:
+    get:
+      tags: [Users]
+      summary: Minimal active-user list for member pickers - admin, test-lead
+      responses:
+        '200': { description: OK }
+  /users/{id}:
+    patch:
+      tags: [Users]
+      summary: Change role / activate / deactivate - admin only
+      description: Changing a role or deactivating revokes the user's refresh tokens so the new role applies on their next login.
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { $ref: '#/components/schemas/Role' }
+                isActive: { type: boolean }
+                name: { type: string }
+      responses:
+        '200': { description: Updated }
+        '400': { description: Cannot change your own role }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ------------------------------------------------------------------ projects
+  /projects:
+    get:
+      tags: [Projects]
+      summary: Projects visible to the caller (cached 1 h)
+      responses:
+        '200':
+          description: OK
+          headers: { X-Cache: { $ref: '#/components/headers/XCache' } }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Project' } }
+    post:
+      tags: [Projects]
+      summary: Create project - admin, test-lead
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '201': { description: Created }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /projects/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Projects]
+      summary: Project with members (cached 1 h)
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Projects]
+      summary: Update project - admin, test-lead (member)
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Projects]
+      summary: Delete project and everything in it - admin only
+      responses:
+        '204': { description: Deleted }
+  /projects/{id}/members:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Projects]
+      summary: List members
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Projects]
+      summary: Add members - admin, test-lead
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userIds: { type: array, items: { type: integer } }
+      responses:
+        '201': { description: Members after the change }
+  /projects/{id}/members/{userId}:
+    delete:
+      tags: [Projects]
+      summary: Remove member - admin, test-lead
+      parameters:
+        - $ref: '#/components/parameters/id'
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Removed }
+
+  # ------------------------------------------------------------------ test cases
+  /testcases:
+    get:
+      tags: [Test cases]
+      summary: Search, filter, sort and paginate test cases - all roles
+      parameters:
+        - $ref: '#/components/parameters/projectId'
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+        - { name: search, in: query, description: 'Full-text on title/description, tag match, or "TC-42"', schema: { type: string } }
+        - { name: priority, in: query, description: Comma separated, schema: { type: string, example: 'high,critical' } }
+        - { name: type, in: query, schema: { type: string, example: 'api,smoke' } }
+        - { name: status, in: query, schema: { type: string, example: ready } }
+        - { name: lastResult, in: query, schema: { type: string, example: 'failed,untested' } }
+        - { name: tags, in: query, schema: { type: string } }
+        - { name: suiteId, in: query, schema: { type: integer } }
+        - { name: assignedTo, in: query, description: 'user id, "me" or "unassigned"', schema: { type: string } }
+        - { name: sortBy, in: query, schema: { type: string, enum: [id, title, priority, type, updated_at, created_at, last_status] } }
+        - { name: sortDir, in: query, schema: { type: string, enum: [asc, desc] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/TestCase' } }
+                  pagination: { $ref: '#/components/schemas/Pagination' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    post:
+      tags: [Test cases]
+      summary: Create test case - admin, test-lead
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TestCaseInput' }
+      responses:
+        '201': { description: Created }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /testcases/tags:
+    get:
+      tags: [Test cases]
+      summary: Tags used in a project with counts
+      parameters: [{ $ref: '#/components/parameters/projectId' }]
+      responses:
+        '200': { description: OK }
+  /testcases/export:
+    get:
+      tags: [Test cases]
+      summary: Export (filtered) test cases as CSV - all roles
+      description: Cells starting with = + - @ are prefixed with ' to prevent spreadsheet formula injection.
+      parameters: [{ $ref: '#/components/parameters/projectId' }]
+      responses:
+        '200': { description: CSV file, content: { text/csv: {} } }
+  /testcases/import:
+    post:
+      tags: [Test cases]
+      summary: Import test cases from CSV - admin, test-lead
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                projectId: { type: integer }
+                file: { type: string, format: binary }
+      responses:
+        '201': { description: '{ imported, failed, errors[] } - invalid rows are reported, valid rows imported' }
+  /testcases/bulk:
+    post:
+      tags: [Test cases]
+      summary: Bulk delete / set priority / set status / assign / add to suite - admin, test-lead
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, ids]
+              properties:
+                action: { type: string, enum: [delete, priority, status, assign, suite] }
+                ids: { type: array, items: { type: integer }, maxItems: 500 }
+                priority: { $ref: '#/components/schemas/Priority' }
+                status: { type: string, enum: [draft, ready, deprecated] }
+                assignedTo: { type: integer, nullable: true }
+                suiteId: { type: integer }
+      responses:
+        '200': { description: '{ action, requested, affected }' }
+  /testcases/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Test cases]
+      summary: Test case with steps and suites - all roles
+      responses:
+        '200': { description: OK }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Test cases]
+      summary: Update (partial) - admin, test-lead. Stores a version snapshot.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TestCaseInput' }
+      responses:
+        '200': { description: Updated - version incremented }
+    delete:
+      tags: [Test cases]
+      summary: Delete - admin, test-lead
+      responses:
+        '204': { description: Deleted }
+  /testcases/{id}/assign:
+    patch:
+      tags: [Test cases]
+      summary: Assign to a tester - admin, test-lead (sends an email notification)
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { assignedTo: { type: integer, nullable: true } } }
+      responses:
+        '200': { description: Updated }
+  /testcases/{id}/versions:
+    get:
+      tags: [Test cases]
+      summary: Previous versions (snapshots)
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      responses:
+        '200': { description: OK }
+  /testcases/{id}/comments:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Test cases]
+      summary: Comments
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Test cases]
+      summary: Add comment - admin, test-lead, tester
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { body: { type: string } } }
+      responses:
+        '201': { description: Created }
+
+  # ------------------------------------------------------------------ suites
+  /suites:
+    get:
+      tags: [Suites]
+      summary: Suites in a project (cached 30 min)
+      parameters: [{ $ref: '#/components/parameters/projectId' }]
+      responses:
+        '200':
+          description: OK
+          headers: { X-Cache: { $ref: '#/components/headers/XCache' } }
+    post:
+      tags: [Suites]
+      summary: Create suite - admin, test-lead
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [projectId, name]
+              properties:
+                projectId: { type: integer }
+                name: { type: string }
+                description: { type: string }
+                testCaseIds: { type: array, items: { type: integer } }
+      responses:
+        '201': { description: Created }
+  /suites/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Suites]
+      summary: Suite with its test cases and their latest results
+      responses:
+        '200': { description: OK }
+    put:
+      tags: [Suites]
+      summary: Rename / describe - admin, test-lead
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Suites]
+      summary: Delete suite (test cases are kept) - admin, test-lead
+      responses:
+        '204': { description: Deleted }
+  /suites/{id}/cases:
+    post:
+      tags: [Suites]
+      summary: Add test cases - admin, test-lead
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { testCaseIds: { type: array, items: { type: integer } } } }
+      responses:
+        '201': { description: '{ added }' }
+  /suites/{id}/cases/{caseId}:
+    delete:
+      tags: [Suites]
+      summary: Remove a test case from the suite - admin, test-lead
+      parameters:
+        - $ref: '#/components/parameters/id'
+        - { name: caseId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Removed }
+  /suites/{id}/run:
+    post:
+      tags: [Suites]
+      summary: Execute the entire suite - creates a run with a pending execution per case (admin, test-lead, tester)
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                assignedTo: { type: integer, nullable: true }
+                environment: { type: string }
+      responses:
+        '201': { description: The new run }
+  /suites/{id}/report:
+    get:
+      tags: [Suites]
+      summary: Suite-level report (cached 15 min)
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      responses:
+        '200': { description: OK }
+
+  # ------------------------------------------------------------------ executions
+  /testexecutions:
+    get:
+      tags: [Executions]
+      summary: Execution history (filter by test case, run, project, assignee)
+      parameters:
+        - { name: projectId, in: query, schema: { type: integer } }
+        - { name: testCaseId, in: query, schema: { type: integer } }
+        - { name: runId, in: query, schema: { type: integer } }
+        - { name: assignedTo, in: query, description: user id or "me", schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, example: 'pending' } }
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Executions]
+      summary: Record a result - admin, test-lead, tester
+      description: If `runId` is given and the run has a pending slot for the case, that slot is filled in. The run auto-completes when nothing is pending.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExecutionInput' }
+      responses:
+        '201': { description: Created }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /testexecutions/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Executions]
+      summary: Execution with steps, attachments and defects
+      responses:
+        '200': { description: OK }
+    put:
+      tags: [Executions]
+      summary: Set / change the result - admin, test-lead, tester
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExecutionInput' }
+      responses:
+        '200': { description: Updated }
+  /testexecutions/{id}/assign:
+    patch:
+      tags: [Executions]
+      summary: Assign an execution to a tester - admin, test-lead
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      responses:
+        '200': { description: Updated }
+  /testexecutions/{id}/attachments:
+    post:
+      tags: [Executions]
+      summary: Upload evidence (max 5 files x 5 MB; png/jpg/gif/webp/pdf/txt/log/csv/json/zip)
+      description: Extension and MIME type are whitelisted, magic bytes are checked, files are stored under random names and always served as downloads.
+      parameters: [{ $ref: '#/components/parameters/id' }]
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files: { type: array, items: { type: string, format: binary } }
+      responses:
+        '201': { description: Attachments of the execution }
+        '400': { description: File type not allowed / content does not match extension / too large }
+  /attachments/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Executions]
+      summary: Download an attachment (project members only)
+      responses:
+        '200': { description: File }
+    delete:
+      tags: [Executions]
+      summary: Delete an attachment (uploader, admin or test-lead)
+      responses:
+        '204': { description: Deleted }
+
+  # ------------------------------------------------------------------ runs
+  /testruns:
+    get:
+      tags: [Runs]
+      summary: Runs with progress
+      parameters:
+        - $ref: '#/components/parameters/projectId'
+        - { name: status, in: query, schema: { type: string, enum: [in-progress, completed, aborted] } }
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Runs]
+      summary: Ad-hoc run from selected test cases - admin, test-lead, tester
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [projectId, name, testCaseIds]
+              properties:
+                projectId: { type: integer }
+                name: { type: string }
+                testCaseIds: { type: array, items: { type: integer } }
+                assignedTo: { type: integer, nullable: true }
+      responses:
+        '201': { description: Created }
+  /testruns/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Runs]
+      summary: Run with every execution
+      responses:
+        '200': { description: OK }
+    patch:
+      tags: [Runs]
+      summary: Complete, abort or reopen - admin, test-lead, tester
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { status: { type: string, enum: [in-progress, completed, aborted] } } }
+      responses:
+        '200': { description: Updated }
+
+  # ------------------------------------------------------------------ defects
+  /defects:
+    get:
+      tags: [Defects]
+      summary: Defects in a project
+      parameters:
+        - $ref: '#/components/parameters/projectId'
+        - { name: status, in: query, schema: { type: string } }
+        - { name: severity, in: query, schema: { type: string } }
+        - { name: testCaseId, in: query, schema: { type: integer } }
+      responses:
+        '200': { description: OK }
+    post:
+      tags: [Defects]
+      summary: Log a defect, optionally from a failed execution - admin, test-lead, tester
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [projectId, title]
+              properties:
+                projectId: { type: integer }
+                executionId: { type: integer }
+                testCaseId: { type: integer }
+                title: { type: string }
+                description: { type: string }
+                severity: { type: string, enum: [minor, major, critical, blocker] }
+                assignedTo: { type: integer }
+      responses:
+        '201': { description: Created }
+  /defects/{id}:
+    parameters: [{ $ref: '#/components/parameters/id' }]
+    get:
+      tags: [Defects]
+      summary: Defect
+      responses:
+        '200': { description: OK }
+    patch:
+      tags: [Defects]
+      summary: Update status / severity / assignee - admin, test-lead, tester
+      responses:
+        '200': { description: Updated }
+
+  # ------------------------------------------------------------------ analytics
+  /analytics/dashboard:
+    get:
+      tags: [Analytics & metrics]
+      summary: All dashboard data in one call (cached 15 min) - all roles
+      description: Summary, daily trend, results by priority and type, coverage, tester progress, defect density and recent runs.
+      parameters:
+        - $ref: '#/components/parameters/projectId'
+        - { name: days, in: query, schema: { type: integer, minimum: 7, maximum: 180, default: 30 } }
+      responses:
+        '200':
+          description: OK
+          headers: { X-Cache: { $ref: '#/components/headers/XCache' } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /metrics/cache:
+    get:
+      tags: [Analytics & metrics]
+      summary: Cache hit/miss statistics, latency and Redis info
+      responses:
+        '200': { description: OK }
+  /metrics/cache/benchmark:
+    post:
+      tags: [Analytics & metrics]
+      summary: Time the dashboard query uncached vs cached
+      parameters: [{ $ref: '#/components/parameters/projectId' }]
+      responses:
+        '200': { description: '{ uncachedAvgMs, cachedAvgMs, speedup, ... }' }
+  /metrics/cache/stats:
+    delete:
+      tags: [Analytics & metrics]
+      summary: Reset cache counters - admin
+      responses:
+        '204': { description: Reset }
+  /audit:
+    get:
+      tags: [Analytics & metrics]
+      summary: Audit trail - admin, test-lead
+      parameters:
+        - { name: projectId, in: query, schema: { type: integer } }
+        - { name: entityType, in: query, schema: { type: string, enum: [test_case, execution, run, suite, defect, project, user] } }
+        - { name: entityId, in: query, schema: { type: integer } }
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { description: OK }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  headers:
+    XCache:
+      description: HIT when served from Redis, MISS when computed from PostgreSQL
+      schema: { type: string, enum: [HIT, MISS] }
+  parameters:
+    id: { name: id, in: path, required: true, schema: { type: integer } }
+    projectId: { name: projectId, in: query, required: true, schema: { type: integer, example: 1 } }
+    page: { name: page, in: query, schema: { type: integer, default: 1 } }
+    limit: { name: limit, in: query, schema: { type: integer, default: 25, maximum: 500 } }
+  responses:
+    Session:
+      description: Logged in. Sets the `tl_refresh` httpOnly cookie.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              user: { $ref: '#/components/schemas/User' }
+              accessToken: { type: string }
+    ValidationError:
+      description: Validation failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Your role cannot perform this action
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Not found (or not a member of the project)
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After: { schema: { type: integer } }
+  schemas:
+    Role: { type: string, enum: [admin, test-lead, tester, read-only] }
+    Priority: { type: string, enum: [low, medium, high, critical] }
+    TestType: { type: string, enum: [functional, integration, regression, smoke, ui, api] }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string, example: body.priority }
+                  message: { type: string }
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        isActive: { type: boolean }
+        permissions: { type: array, items: { type: string }, example: ['testcases:view', 'executions:run'] }
+    Project:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        description: { type: string }
+        version: { type: string }
+        status: { type: string, enum: [active, on-hold, completed, archived] }
+        stats:
+          type: object
+          properties:
+            testCases: { type: integer }
+            suites: { type: integer }
+            members: { type: integer }
+            openDefects: { type: integer }
+    ProjectInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        version: { type: string }
+        status: { type: string, enum: [active, on-hold, completed, archived] }
+        memberIds: { type: array, items: { type: integer } }
+    Step:
+      type: object
+      required: [action, expectedResult]
+      properties:
+        action: { type: string }
+        expectedResult: { type: string }
+    TestCase:
+      type: object
+      properties:
+        id: { type: integer }
+        projectId: { type: integer }
+        title: { type: string }
+        priority: { $ref: '#/components/schemas/Priority' }
+        type: { $ref: '#/components/schemas/TestType' }
+        status: { type: string, enum: [draft, ready, deprecated] }
+        tags: { type: array, items: { type: string } }
+        version: { type: integer }
+        assignedTo: { type: integer, nullable: true }
+        assignedToName: { type: string, nullable: true }
+        stepCount: { type: integer }
+        lastResult: { type: string, nullable: true, enum: [passed, failed, blocked, skipped, null] }
+        lastExecutedAt: { type: string, format: date-time, nullable: true }
+    TestCaseInput:
+      type: object
+      required: [projectId, title]
+      properties:
+        projectId: { type: integer, description: Create only }
+        title: { type: string, minLength: 3 }
+        description: { type: string }
+        priority: { $ref: '#/components/schemas/Priority' }
+        type: { $ref: '#/components/schemas/TestType' }
+        status: { type: string, enum: [draft, ready, deprecated] }
+        preconditions: { type: string }
+        postconditions: { type: string }
+        tags: { type: array, items: { type: string } }
+        steps: { type: array, items: { $ref: '#/components/schemas/Step' } }
+        suiteIds: { type: array, items: { type: integer } }
+        assignedTo: { type: integer, nullable: true }
+    ExecutionInput:
+      type: object
+      required: [status]
+      properties:
+        testCaseId: { type: integer, description: POST only }
+        runId: { type: integer, description: POST only }
+        status: { type: string, enum: [passed, failed, blocked, skipped] }
+        comments: { type: string }
+        environment: { type: string }
+        durationSec: { type: integer }
+        stepResults:
+          type: array
+          items:
+            type: object
+            properties:
+              stepNumber: { type: integer }
+              status: { type: string, enum: [pending, passed, failed, blocked, skipped] }
+              actualResult: { type: string }
