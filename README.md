@@ -11,7 +11,7 @@ Built with **React 18 · Node.js / Express · PostgreSQL · Redis · Recharts**.
 | | |
 |---|---|
 | **Live demo** | _https://testledger.onrender.com_ (free tier: the first request after idle takes ~40 s to wake up) |
-| **Deploy your own** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/abhi9910348188-tech/testledger): app, Postgres and Redis on Render's free tier, nothing to configure ([details](docs/DEPLOYMENT.md)) |
+ |
 | **API docs (Swagger)** | `/api/docs` on the same host · raw spec at `/api/docs/openapi.json` |
 | **Health check** | `/api/health` |
 
