@@ -1,5 +1,7 @@
 # TestLedger
 
+[![CI](https://github.com/abhi9910348188-tech/testledger/actions/workflows/ci.yml/badge.svg)](https://github.com/abhi9910348188-tech/testledger/actions/workflows/ci.yml)
+
 A test case management system for QA teams: write test cases, group them into suites, run them, log defects when something fails, and see how a release is doing from one dashboard.
 
 Built with **React 18 · Node.js / Express · PostgreSQL · Redis · Recharts**.
