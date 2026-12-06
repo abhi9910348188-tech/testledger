@@ -221,7 +221,7 @@ async function seedShop(client, users) {
     client,
     smokeCases.map((c, i) => {
       const done = i < Math.ceil(smokeCases.length * 0.45);
-      const status = done ? (i === 1 ? 'failed' : 'passed') : 'pending';
+      const status = done ? (i === 1 ? 'failed' : i === 2 ? 'blocked' : 'passed') : 'pending';
       return {
         caseId: c.id,
         projectId,
