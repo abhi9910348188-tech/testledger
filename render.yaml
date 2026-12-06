@@ -1,0 +1,27 @@
+# Render Blueprint - one web service that serves both the API and the built
+# React app. Postgres comes from Neon and Redis from Upstash (both free tiers);
+# paste their connection strings when Render asks for the env vars.
+services:
+  - type: web
+    name: testledger
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm run render-build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: "true"
+      - key: REDIS_URL
+        sync: false
+      - key: CLIENT_URL
+        sync: false
