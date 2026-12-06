@@ -1,27 +1,58 @@
-# Render Blueprint - one web service that serves both the API and the built
-# React app. Postgres comes from Neon and Redis from Upstash (both free tiers);
-# paste their connection strings when Render asks for the env vars.
+# Render Blueprint - everything on Render's free tier, nothing to configure.
+#
+#   testledger        web service: Express API + the built React app
+#   testledger-db     PostgreSQL (free)
+#   testledger-cache  Key Value, Redis-compatible (free)
+#
+# Deploy: https://render.com/deploy?repo=https://github.com/abhi9910348188-tech/testledger
+#
+# Migrations and the (idempotent) seed run when the service starts rather than
+# during the build, because only running services are on Render's private
+# network. Both are no-ops after the first boot.
+#
+# Prefer Neon/Upstash? Delete the database + keyvalue blocks and set
+# DATABASE_URL / REDIS_URL by hand (DATABASE_SSL=true for Neon) - see
+# docs/DEPLOYMENT.md.
+
+databases:
+  - name: testledger-db
+    plan: free
+    region: singapore
+    databaseName: testledger
+    user: testledger
+    ipAllowList: [] # private network only
+
 services:
+  - type: keyvalue
+    name: testledger-cache
+    plan: free
+    region: singapore
+    ipAllowList: [] # private network only
+    maxmemoryPolicy: allkeys-lru
+
   - type: web
     name: testledger
     runtime: node
     plan: free
     region: singapore
     buildCommand: npm run render-build
-    startCommand: npm start
+    startCommand: npm run start:render
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: NODE_VERSION
-        value: 22
+        value: "22"
       - key: JWT_SECRET
         generateValue: true
       - key: DATABASE_URL
-        sync: false
+        fromDatabase:
+          name: testledger-db
+          property: connectionString
       - key: DATABASE_SSL
-        value: "true"
+        value: "false" # internal connection on Render's private network
       - key: REDIS_URL
-        sync: false
-      - key: CLIENT_URL
-        sync: false
+        fromService:
+          type: keyvalue
+          name: testledger-cache
+          property: connectionString

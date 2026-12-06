@@ -28,7 +28,8 @@ const env = {
   accessTokenTtl: process.env.ACCESS_TOKEN_TTL || '15m',
   refreshTokenDays: toInt(process.env.REFRESH_TOKEN_DAYS, 7),
 
-  clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
+  // Render sets RENDER_EXTERNAL_URL automatically, so no CORS setup is needed there
+  clientUrl: process.env.CLIENT_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5173',
 
   uploadDir: process.env.UPLOAD_DIR || 'uploads',
   maxUploadMb: toInt(process.env.MAX_UPLOAD_MB, 5),

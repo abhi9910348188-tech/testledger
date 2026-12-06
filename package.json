@@ -13,7 +13,8 @@
     "db:seed": "npm run db:seed --prefix backend",
     "db:reset": "npm run db:reset --prefix backend",
     "test": "npm test --prefix backend",
-    "render-build": "npm run install:all && npm run build && npm run db:migrate && npm run db:seed"
+    "render-build": "npm run install:all && npm run build",
+    "start:render": "npm run db:migrate && npm run db:seed && npm start"
   },
   "engines": {
     "node": ">=20"
