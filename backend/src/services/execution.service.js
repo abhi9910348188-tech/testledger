@@ -225,12 +225,16 @@ export async function recordExecution(user, data) {
       if (!runRows[0]) throw ApiError.badRequest('Run does not belong to this project');
       if (runRows[0].status !== 'in-progress') throw ApiError.badRequest('This run is already closed');
 
-      // fill in the pending slot for this case if the run has one
+      // Fill in the pending slot for this case if the run has one. The outer
+      // "status = 'pending'" is re-checked after a row lock, so if two testers
+      // save at the same moment the second one doesn't overwrite the first -
+      // it falls through to the INSERT below and becomes a re-test in history.
       const { rows: updated } = await client.query(
         `UPDATE test_executions
             SET status = $1, comments = $2, step_results = $3, duration_sec = $4,
                 environment = COALESCE($5, environment), executed_by = $6, executed_at = NOW()
           WHERE id = (SELECT id FROM test_executions WHERE run_id = $7 AND test_case_id = $8 AND status = 'pending' LIMIT 1)
+            AND status = 'pending'
           RETURNING *`,
         [data.status, data.comments ?? null, JSON.stringify(data.stepResults), data.durationSec ?? null, data.environment ?? null, user.id, data.runId, tc.id],
       );
